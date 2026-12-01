@@ -1,7 +1,10 @@
 {
   "name": "genwalleth",
   "description": "CLI utility for generating ethereum wallets with specified letters and numbers",
-  "version": "1.0.1",
+  "version": "1.0.2",
+  "engines": {
+    "node": ">=20.19"
+  },
   "bin": {
     "genwalleth": "bin/index.js"
   },
@@ -10,13 +13,11 @@
   },
   "license": "MIT",
   "dependencies": {
-    "js-sha3": "^0.8.0",
-    "randombytes": "^2.1.0",
-    "secp256k1": "^4.0.3",
-    "yargs": "^17.6.2"
+    "@noble/curves": "^2.4.0",
+    "hash-wasm": "^4.13.0",
+    "js-sha3": "^0.8.0"
   },
   "main": "bin/index.js",
-  "devDependencies": {},
   "repository": {
     "type": "git",
     "url": "https://github.com/fffedor/genwalleth.git"

@@ -6,18 +6,19 @@ const { randomBytes } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const os = require('node:os');
 const { keccak256 } = require('js-sha3');
-const secp256k1 = require('secp256k1');
+const { createKeccak } = require('hash-wasm');
+const { secp256k1 } = require('@noble/curves/secp256k1.js');
 
 const CURVE_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
 const randomPrivateKey = () => {
   for (;;) {
     const key = randomBytes(32);
-    if (secp256k1.privateKeyVerify(key)) return key;
+    if (secp256k1.utils.isValidSecretKey(key)) return key;
   }
 };
 
-const publicKeyOf = (privKey) => secp256k1.publicKeyCreate(privKey, false);
+const publicKeyOf = (privKey) => secp256k1.getPublicKey(privKey, false);
 
 const addressOf = (pubKey) =>
   Buffer.from(keccak256.arrayBuffer(pubKey.subarray(1)), 12, 20).toString('hex');
@@ -37,37 +38,112 @@ const toWallet = (privKey, pubKey) => ({
   publicKey: Buffer.from(pubKey.subarray(1)).toString('hex'),
 });
 
-const runWorker = ({ pattern, caseSensitive, matchPrefix, stopFlag }) => {
-  const BATCH_SIZE = 1000;
-  const lower = pattern.toLowerCase();
-  const fits = (s, p) => (matchPrefix ? s.startsWith(p) : s.endsWith(p));
-  const matches = (addrHex) =>
-    fits(addrHex, lower) && (!caseSensitive || fits(toChecksum(addrHex), pattern));
+const FIELD_PRIME = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const HALF_BATCH = 512;
+const BATCH_SIZE = 2 * HALF_BATCH + 1;
 
-  const G = publicKeyOf(Buffer.from('01'.padStart(64, '0'), 'hex'));
-  const base = randomPrivateKey();
-  let pubKey = publicKeyOf(base);
+const mod = (a) => {
+  const r = a % FIELD_PRIME;
+  return r < 0n ? r + FIELD_PRIME : r;
+};
+
+const invert = (a) => {
+  let result = 1n;
+  let base = a;
+  for (let e = FIELD_PRIME - 2n; e > 0n; e >>= 1n) {
+    if (e & 1n) result = (result * base) % FIELD_PRIME;
+    base = (base * base) % FIELD_PRIME;
+  }
+  return result;
+};
+
+const hex64 = (n) => n.toString(16).padStart(64, '0');
+const keyOf = (scalar) => Buffer.from(hex64(((scalar % CURVE_ORDER) + CURVE_ORDER) % CURVE_ORDER), 'hex');
+const pointOf = (privKey) => {
+  const pub = Buffer.from(publicKeyOf(privKey)).toString('hex');
+  return { x: BigInt('0x' + pub.slice(2, 66)), y: BigInt('0x' + pub.slice(66)) };
+};
+
+const addPoints = (p, q) => {
+  const slope = ((q.y - p.y) * invert(mod(q.x - p.x))) % FIELD_PRIME;
+  const x = mod(slope * slope - p.x - q.x);
+  return { x, y: mod(slope * (p.x - x) - p.y) };
+};
+
+const runWorker = async ({ pattern, caseSensitive, matchPrefix, stopFlag }) => {
+  const fits = (s, p) => (matchPrefix ? s.startsWith(p) : s.endsWith(p));
+  const nibbles = [...pattern.toLowerCase()].map((ch) => parseInt(ch, 16));
+  const first = matchPrefix ? 0 : 40 - nibbles.length;
+  const raw = Buffer.alloc(64);
+  const hasher = await createKeccak(256);
+
+  const table = [pointOf(keyOf(1n)), pointOf(keyOf(2n))];
+  while (table.length < HALF_BATCH) table.push(addPoints(table[table.length - 1], table[0]));
+  const jump = pointOf(keyOf(BigInt(BATCH_SIZE)));
+  const dens = new Array(HALF_BATCH + 1);
+  const prefix = new Array(HALF_BATCH + 1);
+  const inv = new Array(HALF_BATCH + 1);
+
+  const base = BigInt('0x' + randomPrivateKey().toString('hex'));
+  let { x: cx, y: cy } = pointOf(keyOf(base));
   let offset = 0;
   let unreported = 0;
 
-  for (;;) {
+  const check = (x, y, delta) => {
     unreported++;
-    if (matches(addressOf(pubKey))) {
-      const scalar = (BigInt('0x' + base.toString('hex')) + BigInt(offset)) % CURVE_ORDER;
-      const privKey = Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex');
-      if (!publicKeyOf(privKey).every((b, i) => b === pubKey[i])) {
-        throw new Error('Self-check failed: private key does not match the address');
+    raw.write(hex64(x), 0, 'hex');
+    raw.write(hex64(y), 32, 'hex');
+    const hash = hasher.init().update(raw).digest('binary');
+    for (let j = 0; j < nibbles.length; j++) {
+      const pos = first + j;
+      const byte = hash[12 + (pos >> 1)];
+      if ((pos & 1 ? byte & 15 : byte >> 4) !== nibbles[j]) return false;
+    }
+    const privKey = keyOf(base + BigInt(delta));
+    const wallet = toWallet(privKey, publicKeyOf(privKey));
+    const address = wallet.address.slice(2);
+    if (!fits(address.toLowerCase(), pattern.toLowerCase())) {
+      throw new Error('Self-check failed: private key does not match the address');
+    }
+    if (caseSensitive && !fits(address, pattern)) return false;
+    parentPort.postMessage({ attempts: unreported, wallet });
+    return true;
+  };
+
+  for (;;) {
+    if (check(cx, cy, offset)) return;
+
+    let acc = 1n;
+    for (let i = 0; i <= HALF_BATCH; i++) {
+      dens[i] = mod((i < HALF_BATCH ? table[i].x : jump.x) - cx);
+      prefix[i] = acc;
+      acc = (acc * dens[i]) % FIELD_PRIME;
+    }
+    let invAcc = invert(acc);
+    for (let i = HALF_BATCH; i >= 0; i--) {
+      inv[i] = (invAcc * prefix[i]) % FIELD_PRIME;
+      invAcc = (invAcc * dens[i]) % FIELD_PRIME;
+    }
+
+    for (let i = 0; i < HALF_BATCH; i++) {
+      const { x: tx, y: ty } = table[i];
+      for (const sign of [1, -1]) {
+        const slope = ((sign === 1 ? ty - cy : -ty - cy) * inv[i]) % FIELD_PRIME;
+        const x = mod(slope * slope - cx - tx);
+        const y = mod(slope * (cx - x) - cy);
+        if (check(x, y, offset + sign * (i + 1))) return;
       }
-      parentPort.postMessage({ attempts: unreported, wallet: toWallet(privKey, pubKey) });
-      return;
     }
-    pubKey = secp256k1.publicKeyCombine([pubKey, G], false);
-    offset++;
-    if (unreported === BATCH_SIZE) {
-      if (Atomics.load(stopFlag, 0)) return;
-      parentPort.postMessage({ attempts: unreported });
-      unreported = 0;
-    }
+
+    const slope = ((jump.y - cy) * inv[HALF_BATCH]) % FIELD_PRIME;
+    const nx = mod(slope * slope - cx - jump.x);
+    cy = mod(slope * (cx - nx) - cy);
+    cx = nx;
+    offset += BATCH_SIZE;
+
+    if (Atomics.load(stopFlag, 0)) return;
+    parentPort.postMessage({ attempts: unreported });
+    unreported = 0;
   }
 };
 
@@ -77,7 +153,9 @@ const fail = (message) => {
   process.exit(1);
 };
 
-const HELP = `Usage: genwalleth -i <pattern> [options]
+const help = (version) => `genwalleth v${version}
+
+Usage: genwalleth -i <pattern> [options]
 
 Options:
   -i, --input      Hex pattern (0-9, A-F); empty = random wallet
@@ -85,6 +163,7 @@ Options:
   -s, --sensitive  Case sensitive (matches the EIP-55 checksum casing)
   -t, --threads    Number of threads (default: all cores)
   -j, --json       JSON output
+  -v, --version    Show version
   -h, --help       Show help
 
 Examples:
@@ -102,14 +181,16 @@ const parseOptions = () => {
         sensitive: { type: 'boolean', short: 's', default: false },
         threads: { type: 'string', short: 't', default: String(cores) },
         json: { type: 'boolean', short: 'j', default: false },
+        version: { type: 'boolean', short: 'v', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
     }));
   } catch (err) {
     fail(err.message);
   }
-  if (values.help) {
-    console.log(HELP);
+  if (values.help || values.version) {
+    const { version } = require('../package.json');
+    console.log(values.help ? help(version) : version);
     process.exit(0);
   }
 
@@ -162,7 +243,9 @@ const runMain = () => {
 
   const stopFlag = new Int32Array(new SharedArrayBuffer(4));
   let attempts = 0;
+  let done = false;
   const stop = (code) => {
+    done = true;
     Atomics.store(stopFlag, 0, 1);
     clearInterval(timer);
     clearLine();
@@ -182,11 +265,11 @@ const runMain = () => {
   }, 100);
 
   process.on('SIGINT', () => {
+    if (done) return;
     stop(130);
     console.error(c(33, 'Search cancelled.'));
   });
 
-  let found = false;
   for (let i = 0; i < options.threads; i++) {
     const worker = new Worker(__filename, {
       workerData: {
@@ -197,17 +280,21 @@ const runMain = () => {
       },
     });
     worker.on('message', ({ attempts: delta, wallet }) => {
-      if (found) return;
+      if (done) return;
       attempts += delta;
       if (!wallet) return;
-      found = true;
       stop(0);
       report(wallet, attempts, options.threads);
     });
     worker.on('error', (err) => {
-      if (found) return;
+      if (done) return;
       stop(1);
       console.error(`${c(31, 'Worker error:')} ${err.message}`);
+    });
+    worker.on('exit', () => {
+      if (done) return;
+      stop(1);
+      console.error(`${c(31, 'Worker error:')} worker exited unexpectedly`);
     });
   }
 };
