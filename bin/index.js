@@ -1,278 +1,216 @@
 #!/usr/bin/env node
-const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
-const os = require('os');
-const yargs = require('yargs');
+'use strict';
 
-if (isMainThread) {
-  const startTimer = process.hrtime();
-  const getExecutionTime = () => {
-    const [secs, nanos] = process.hrtime(startTimer);
-    return (secs + nanos / 1e9).toFixed(2);
-  };
-  
-  const options = yargs
-    .usage('Usage: genwalleth -i <input>')
-    .option('i', { alias: 'input', describe: 'Hex pattern (0-9, A-F)', type: 'string', default: '' })
-    .option('s', { alias: 'sensitive', describe: 'Case sensitive mode', type: 'boolean', default: false })
-    .option('p', { alias: 'prefix', describe: 'Match at start (suffix by default)', type: 'boolean', default: false })
-    .option('j', { alias: 'json', describe: 'JSON output', type: 'boolean', default: false })
-    .option('t', { alias: 'threads', describe: 'Number of threads', type: 'number', default: os.cpus().length })
-    .example('genwalleth -i dead', 'Find address ending with "dead"')
-    .example('genwalleth -i cafe -t 8', 'Use 8 threads')
-    .help('h').alias('h', 'help').argv;
-  
-  const isValidHexInput = (input) => /^[0-9a-fA-F]*$/.test(input);
-  
-  const validateInput = (input) => {
-    if (!isValidHexInput(input)) {
-      console.error('\x1b[31mError:\x1b[0m Input must be hex (0-9, A-F)');
-      process.exit(1);
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
+const { randomBytes } = require('node:crypto');
+const { parseArgs } = require('node:util');
+const os = require('node:os');
+const { keccak256 } = require('js-sha3');
+const secp256k1 = require('secp256k1');
+
+const CURVE_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+const randomPrivateKey = () => {
+  for (;;) {
+    const key = randomBytes(32);
+    if (secp256k1.privateKeyVerify(key)) return key;
+  }
+};
+
+const publicKeyOf = (privKey) => secp256k1.publicKeyCreate(privKey, false);
+
+const addressOf = (pubKey) =>
+  Buffer.from(keccak256.arrayBuffer(pubKey.subarray(1)), 12, 20).toString('hex');
+
+const toChecksum = (addrHex) => {
+  const hash = keccak256(addrHex);
+  let out = '';
+  for (let i = 0; i < 40; i++) {
+    out += parseInt(hash[i], 16) >= 8 ? addrHex[i].toUpperCase() : addrHex[i];
+  }
+  return out;
+};
+
+const toWallet = (privKey, pubKey) => ({
+  address: '0x' + toChecksum(addressOf(pubKey)),
+  privateKey: Buffer.from(privKey).toString('hex'),
+  publicKey: Buffer.from(pubKey.subarray(1)).toString('hex'),
+});
+
+const runWorker = ({ pattern, caseSensitive, matchPrefix, stopFlag }) => {
+  const BATCH_SIZE = 1000;
+  const lower = pattern.toLowerCase();
+  const fits = (s, p) => (matchPrefix ? s.startsWith(p) : s.endsWith(p));
+  const matches = (addrHex) =>
+    fits(addrHex, lower) && (!caseSensitive || fits(toChecksum(addrHex), pattern));
+
+  const G = publicKeyOf(Buffer.from('01'.padStart(64, '0'), 'hex'));
+  const base = randomPrivateKey();
+  let pubKey = publicKeyOf(base);
+  let offset = 0;
+  let unreported = 0;
+
+  for (;;) {
+    unreported++;
+    if (matches(addressOf(pubKey))) {
+      const scalar = (BigInt('0x' + base.toString('hex')) + BigInt(offset)) % CURVE_ORDER;
+      const privKey = Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex');
+      if (!publicKeyOf(privKey).every((b, i) => b === pubKey[i])) {
+        throw new Error('Self-check failed: private key does not match the address');
+      }
+      parentPort.postMessage({ attempts: unreported, wallet: toWallet(privKey, pubKey) });
+      return;
     }
-    if (input.length > 40) {
-      console.error('\x1b[31mError:\x1b[0m Max 40 characters');
-      process.exit(1);
+    pubKey = secp256k1.publicKeyCombine([pubKey, G], false);
+    offset++;
+    if (unreported === BATCH_SIZE) {
+      if (Atomics.load(stopFlag, 0)) return;
+      parentPort.postMessage({ attempts: unreported });
+      unreported = 0;
     }
-    if (input.length > 6) {
-      const est = Math.pow(16, input.length);
-      console.warn(`\x1b[33mWarning:\x1b[0m ~${est.toLocaleString()} attempts avg.\n`);
-    }
-  };
-  
-  const clearLine = () => {
-    if (process.stdout.isTTY) {
-      process.stdout.clearLine(0);
-      process.stdout.cursorTo(0);
-    }
-  };
-  
-  const printProgress = (attempts, threads) => {
-    if (!process.stdout.isTTY) return;
-    clearLine();
-    const elapsed = parseFloat(getExecutionTime());
-    const rate = elapsed > 0 ? (attempts / elapsed).toFixed(0) : '0';
-    process.stdout.write(
-      `\x1b[36mAttempts:\x1b[0m \x1b[32m${attempts.toLocaleString()}\x1b[0m \x1b[2m|\x1b[0m ` +
-      `\x1b[36mRate:\x1b[0m \x1b[32m${parseInt(rate).toLocaleString()}/s\x1b[0m \x1b[2m|\x1b[0m ` +
-      `\x1b[36mThreads:\x1b[0m \x1b[32m${threads}\x1b[0m \x1b[2m|\x1b[0m ` +
-      `\x1b[36mTime:\x1b[0m \x1b[32m${getExecutionTime()}s\x1b[0m \x1b[2m| Ctrl+C to exit\x1b[0m`
-    );
-  };
-  
-  const printResult = (data) => {
-    clearLine();
-    const lines = Object.entries(data).map(([key, value]) => {
-      const k = key.replace(/_/g, ' ');
-      const v = key === 'Address' ? `\x1b[33m${value}\x1b[0m` : `\x1b[32m${value}\x1b[0m`;
-      return `\x1b[36m* ${k}:\x1b[0m ${v}`;
-    });
-    console.log(lines.join('\n'));
-  };
-  
-  const generateSingleWallet = () => {
-    const { keccak256 } = require('js-sha3');
-    const secp256k1 = require('secp256k1');
-    const randomBytes = require('randombytes');
-    
-    let privKey, pubKey;
-    while (true) {
-      try {
-        privKey = randomBytes(32);
-        pubKey = secp256k1.publicKeyCreate(privKey, false).slice(1);
-        break;
-      } catch { }
-    }
-    
-    const addrBytes = keccak256.array(pubKey).slice(12);
-    const addrHex = Buffer.from(addrBytes).toString('hex');
-    const hash = keccak256.hex(addrHex);
-    let checksummed = '';
-    for (let i = 0; i < addrHex.length; i++) {
-      checksummed += parseInt(hash[i], 16) >= 8 ? addrHex[i].toUpperCase() : addrHex[i];
-    }
-    
-    return {
-      address: '0x' + checksummed,
-      privateKey: privKey.toString('hex'),
-      publicKey: Buffer.from(pubKey).toString('hex'),
-    };
-  };
-  
-  validateInput(options.input);
-  
-  if (!options.input) {
-    const wallet = generateSingleWallet();
-    if (options.json) {
-      console.log(JSON.stringify({
-        ...wallet,
-        attempts: 1,
-        executionTime: getExecutionTime(),
-      }));
-    } else {
-      printResult({
-        Address: wallet.address,
-        Private_key: wallet.privateKey,
-        Attempts: '1',
-        Execution_time: `${getExecutionTime()}s`,
-      });
-    }
+  }
+};
+
+const c = (code, text) => `\x1b[${code}m${text}\x1b[0m`;
+const fail = (message) => {
+  console.error(`${c(31, 'Error:')} ${message}`);
+  process.exit(1);
+};
+
+const HELP = `Usage: genwalleth -i <pattern> [options]
+
+Options:
+  -i, --input      Hex pattern (0-9, A-F); empty = random wallet
+  -p, --prefix     Match at start (suffix by default)
+  -s, --sensitive  Case sensitive (matches the EIP-55 checksum casing)
+  -t, --threads    Number of threads (default: all cores)
+  -j, --json       JSON output
+  -h, --help       Show help
+
+Examples:
+  genwalleth -i dead          Find address ending with "dead"
+  genwalleth -i cafe -p -t 8  Starting with "cafe", 8 threads`;
+
+const parseOptions = () => {
+  const cores = os.availableParallelism();
+  let values;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        input: { type: 'string', short: 'i', default: '' },
+        prefix: { type: 'boolean', short: 'p', default: false },
+        sensitive: { type: 'boolean', short: 's', default: false },
+        threads: { type: 'string', short: 't', default: String(cores) },
+        json: { type: 'boolean', short: 'j', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    }));
+  } catch (err) {
+    fail(err.message);
+  }
+  if (values.help) {
+    console.log(HELP);
     process.exit(0);
   }
-  
-  const numThreads = Math.max(1, Math.min(options.threads, os.cpus().length * 2));
-  const workers = [];
-  let totalAttempts = 0;
-  let found = false;
-  let progressInterval;
-  
-  const cleanup = () => {
-    clearInterval(progressInterval);
-    workers.forEach(w => w.terminate());
-  };
-  
-  process.on('SIGINT', () => {
-    cleanup();
+
+  const pattern = values.input.replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{0,40}$/.test(pattern)) fail('Input must be up to 40 hex characters (0-9, A-F)');
+
+  const threads = Number(values.threads);
+  if (!Number.isInteger(threads) || threads < 1) fail('Threads must be a positive integer');
+
+  return { ...values, pattern, threads: Math.min(threads, cores) };
+};
+
+const expectedAttempts = (pattern, caseSensitive) =>
+  16 ** pattern.length * (caseSensitive ? 2 ** pattern.replace(/\d/g, '').length : 1);
+
+const runMain = () => {
+  const options = parseOptions();
+  const startedAt = process.hrtime.bigint();
+  const elapsed = () => Number(process.hrtime.bigint() - startedAt) / 1e9;
+  const showProgress = !options.json && process.stderr.isTTY;
+  const clearLine = () => showProgress && process.stderr.write('\r\x1b[K');
+
+  const report = (wallet, attempts, threads) => {
     clearLine();
-    console.log('\n\x1b[33mSearch cancelled.\x1b[0m');
-    process.exit(0);
-  });
-  
-  progressInterval = setInterval(() => {
-    if (!options.json && !found) printProgress(totalAttempts, numThreads);
+    const executionTime = elapsed().toFixed(2);
+    if (options.json) {
+      console.log(JSON.stringify({ ...wallet, attempts, executionTime, threads }));
+      return;
+    }
+    const row = (label, value, color = 32) => `${c(36, `* ${label}:`)} ${c(color, value)}`;
+    console.log([
+      row('Address', wallet.address, 33),
+      row('Private key', wallet.privateKey),
+      row('Attempts', attempts.toLocaleString()),
+      row('Threads used', threads),
+      row('Execution time', `${executionTime}s`),
+    ].join('\n'));
+  };
+
+  if (!options.pattern) {
+    const privKey = randomPrivateKey();
+    report(toWallet(privKey, publicKeyOf(privKey)), 1, 1);
+    return;
+  }
+
+  const expected = expectedAttempts(options.pattern, options.sensitive);
+  if (expected > 16 ** 6) {
+    console.error(`${c(33, 'Warning:')} ~${expected.toLocaleString()} attempts on average.\n`);
+  }
+
+  const stopFlag = new Int32Array(new SharedArrayBuffer(4));
+  let attempts = 0;
+  const stop = (code) => {
+    Atomics.store(stopFlag, 0, 1);
+    clearInterval(timer);
+    clearLine();
+    process.exitCode = code;
+  };
+
+  const timer = setInterval(() => {
+    if (!showProgress) return;
+    const cell = (label, value) => `${c(36, `${label}:`)} ${c(32, value)}`;
+    process.stderr.write('\r\x1b[K' + [
+      cell('Attempts', attempts.toLocaleString()),
+      cell('Rate', `${Math.round(attempts / elapsed()).toLocaleString()}/s`),
+      cell('Threads', options.threads),
+      cell('Time', `${elapsed().toFixed(2)}s`),
+      c(2, 'Ctrl+C to exit'),
+    ].join(c(2, ' | ')));
   }, 100);
-  
-  for (let i = 0; i < numThreads; i++) {
+
+  process.on('SIGINT', () => {
+    stop(130);
+    console.error(c(33, 'Search cancelled.'));
+  });
+
+  let found = false;
+  for (let i = 0; i < options.threads; i++) {
     const worker = new Worker(__filename, {
       workerData: {
-        pattern: options.input,
+        pattern: options.pattern,
         caseSensitive: options.sensitive,
         matchPrefix: options.prefix,
-        workerId: i,
-      }
+        stopFlag,
+      },
     });
-    
-    worker.on('message', (msg) => {
+    worker.on('message', ({ attempts: delta, wallet }) => {
       if (found) return;
-      
-      if (msg.type === 'progress') {
-        totalAttempts += msg.attempts;
-      } else if (msg.type === 'found') {
-        found = true;
-        cleanup();
-        
-        const result = msg.wallet;
-        const finalAttempts = totalAttempts + msg.attempts;
-        
-        if (options.json) {
-          console.log(JSON.stringify({
-            address: result.address,
-            privateKey: result.privKey,
-            publicKey: result.pubKey,
-            attempts: finalAttempts,
-            executionTime: getExecutionTime(),
-            threads: numThreads,
-          }));
-        } else {
-          printResult({
-            Address: result.address,
-            Private_key: result.privKey,
-            Attempts: finalAttempts.toLocaleString(),
-            Threads_used: numThreads,
-            Execution_time: `${getExecutionTime()}s`,
-          });
-        }
-        process.exit(0);
-      }
+      attempts += delta;
+      if (!wallet) return;
+      found = true;
+      stop(0);
+      report(wallet, attempts, options.threads);
     });
-    
     worker.on('error', (err) => {
-      console.error('\x1b[31mWorker error:\x1b[0m', err.message);
-      cleanup();
-      process.exit(1);
+      if (found) return;
+      stop(1);
+      console.error(`${c(31, 'Worker error:')} ${err.message}`);
     });
-    
-    workers.push(worker);
   }
-  
-} else {
-  const { keccak256 } = require('js-sha3');
-  const secp256k1 = require('secp256k1');
-  const randomBytes = require('randombytes');
-  
-  const { pattern, caseSensitive, matchPrefix } = workerData;
-  const normalizedPattern = caseSensitive ? pattern : pattern.toLowerCase();
-  const patternLen = pattern.length;
-  
-  const BATCH_SIZE = 1000;
-  const PRIV_KEY_BYTES = 32;
-  const ADDR_OFFSET = 12;
-  
-  let localAttempts = 0;
-  let totalLocalAttempts = 0;
-  
-  const toChecksumAddress = (addrHex) => {
-    const hash = keccak256.hex(addrHex);
-    let out = '';
-    for (let i = 0; i < 40; i++) {
-      out += parseInt(hash[i], 16) >= 8 ? addrHex[i].toUpperCase() : addrHex[i];
-    }
-    return out;
-  };
-  
-  const matchAddress = (addrHex, checksumAddr) => {
-    const compareAddr = caseSensitive ? checksumAddr : addrHex;
-    if (matchPrefix) {
-      for (let i = 0; i < patternLen; i++) {
-        if (compareAddr[i] !== normalizedPattern[i]) return false;
-      }
-    } else {
-      const offset = 40 - patternLen;
-      for (let i = 0; i < patternLen; i++) {
-        if (compareAddr[offset + i] !== normalizedPattern[i]) return false;
-      }
-    }
-    return true;
-  };
-  
-  while (true) {
-    for (let batch = 0; batch < BATCH_SIZE; batch++) {
-      localAttempts++;
-      totalLocalAttempts++;
-      
-      let privKey, pubKey;
-      try {
-        privKey = randomBytes(PRIV_KEY_BYTES);
-        pubKey = secp256k1.publicKeyCreate(privKey, false);
-      } catch {
-        continue;
-      }
-      
-      const pubKeyData = pubKey.subarray(1);
-      const keccakResult = keccak256.array(pubKeyData);
-      
-      let addrHex = '';
-      for (let i = ADDR_OFFSET; i < 32; i++) {
-        const byte = keccakResult[i];
-        addrHex += (byte < 16 ? '0' : '') + byte.toString(16);
-      }
-      
-      const checksumAddr = caseSensitive ? toChecksumAddress(addrHex) : null;
-      
-      if (matchAddress(addrHex, checksumAddr)) {
-        const finalChecksum = checksumAddr || toChecksumAddress(addrHex);
-        parentPort.postMessage({
-          type: 'found',
-          attempts: totalLocalAttempts,
-          wallet: {
-            address: '0x' + finalChecksum,
-            privKey: privKey.toString('hex'),
-            pubKey: Buffer.from(pubKeyData).toString('hex'),
-          }
-        });
-        return;
-      }
-    }
-    
-    parentPort.postMessage({ type: 'progress', attempts: localAttempts });
-    localAttempts = 0;
-  }
-}
+};
+
+if (isMainThread) runMain();
+else runWorker(workerData);
